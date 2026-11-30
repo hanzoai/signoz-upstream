@@ -11,6 +11,7 @@ from fixtures.querier import (
     RequestType,
     assert_distribution_sums_heatmap,
     build_aggregation,
+    build_formula_query,
     build_group_by_field,
     build_heatmap_query,
     build_linear_bucket_options,
@@ -205,3 +206,75 @@ def test_heatmap_rejections(
     )
     assert response.status_code == HTTPStatus.BAD_REQUEST, response.text
     assert expected_message in get_error_message(response.json())
+
+
+@pytest.mark.parametrize("disabled_expression", ["attribute.quantity", "count()"], ids=["bare_field", "aggregation"])
+def test_disabled_query_without_formula(
+    signoz: types.SigNoz,
+    create_user_admin: None,  # pylint: disable=unused-argument
+    get_token: Callable[[str, str], str],
+    insert_logs: Callable[[list[Logs]], None],
+    disabled_expression: str,
+) -> None:
+    now = datetime.now(tz=UTC).replace(second=0, microsecond=0)
+    insert_logs(
+        [
+            Logs(
+                timestamp=now - timedelta(seconds=index + 1),
+                resources={"service.name": "heatmap-disabled-input"},
+                attributes={"response_bytes": response_bytes, "quantity": quantity},
+                body=f"served {response_bytes} bytes for {quantity} items",
+            )
+            for index, (response_bytes, quantity) in enumerate([(50, 3), (250, 7)])
+        ]
+    )
+
+    token = get_token(USER_ADMIN_EMAIL, USER_ADMIN_PASSWORD)
+    start_ms = int((now - timedelta(minutes=5)).timestamp() * 1000)
+    end_ms = int((now + timedelta(seconds=5)).timestamp() * 1000)
+    drawn = build_heatmap_query(
+        "A",
+        "logs",
+        "response_bytes",
+        filter_expression="service.name = 'heatmap-disabled-input'",
+        bucket_options=build_linear_bucket_options(1000, 10),
+    )
+    alone = make_query_request(signoz, token, start_ms, end_ms, [drawn], request_type=RequestType.HEATMAP)
+    assert alone.status_code == HTTPStatus.OK, alone.text
+
+    # no formula reads the disabled query, so it does not run
+    queries = [drawn, build_heatmap_query("B", "logs", disabled_expression, filter_expression="service.name = 'heatmap-disabled-input'", disabled=True)]
+    response = make_query_request(signoz, token, start_ms, end_ms, queries, request_type=RequestType.HEATMAP)
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert_distribution_sums_heatmap(signoz, token, start_ms, end_ms, queries, response)
+
+    data = response.json()
+    assert [result["queryName"] for result in data["data"]["data"]["results"]] == ["A"]
+    assert get_buckets(data, "A") == pytest.approx(get_buckets(alone.json(), "A"))
+    assert [column["values"] for column in get_heatmap_columns(data, "A")] == [column["values"] for column in get_heatmap_columns(alone.json(), "A")]
+
+
+@pytest.mark.parametrize("request_type", [RequestType.HEATMAP, RequestType.DISTRIBUTION], ids=["heatmap", "distribution"])
+@pytest.mark.parametrize("expression", ["response_bytes", "avg(response_bytes)"], ids=["bare_field", "aggregation"])
+def test_formula_over_logs_query(
+    signoz: types.SigNoz,
+    create_user_admin: None,  # pylint: disable=unused-argument
+    get_token: Callable[[str, str], str],
+    expression: str,
+    request_type: str,
+) -> None:
+    now = datetime.now(tz=UTC).replace(second=0, microsecond=0)
+    token = get_token(USER_ADMIN_EMAIL, USER_ADMIN_PASSWORD)
+    response = make_query_request(
+        signoz,
+        token,
+        int((now - timedelta(minutes=5)).timestamp() * 1000),
+        int(now.timestamp() * 1000),
+        [
+            build_heatmap_query("A", "logs", expression, disabled=True),
+            build_formula_query("F1", "A * 2"),
+        ],
+        request_type=request_type,
+    )
+    assert response.status_code == HTTPStatus.BAD_REQUEST, response.text
+    assert 'formula "F1" reads logs or traces query "A", but logs and traces heatmaps do not support formulas' in get_error_message(response.json())

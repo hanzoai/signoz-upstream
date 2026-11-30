@@ -203,11 +203,25 @@ func (q *querier) buildQueries(
 	queries := make(map[string]qbtypes.Query)
 	steps := make(map[string]qbtypes.Step)
 
+	formulaInputs := map[string]bool{}
+	if req.RequestType.CountsIntoBuckets() {
+		var err error
+		if formulaInputs, err = req.EnabledFormulaInputNames(); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	for _, query := range req.CompositeQuery.Queries {
 		queryName := query.GetQueryName()
 
 		// skip if it is dependecy of traceOperatorQuery
 		if query.GetType() != qbtypes.QueryTypeTraceOperator && dependencyQueries[queryName] {
+			continue
+		}
+
+		// A heatmap draws only its enabled query, so a disabled one runs only
+		// to feed a formula.
+		if req.RequestType.CountsIntoBuckets() && query.Type != qbtypes.QueryTypeFormula && query.IsDisabled() && !formulaInputs[queryName] {
 			continue
 		}
 
